@@ -2,6 +2,7 @@
 #import "Kernel.h"
 #import "krw_ext.h"
 #import "sandbox_token.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <UIKit/UIKit.h>
 #include <unistd.h>
 
@@ -12,20 +13,15 @@ static void L(NSString *f, ...) { va_list ap; va_start(ap, f); NSString *s = [[N
 static KRWProcessLayout gLayout; static KRWInfo gInfo; static uint64_t gProc, gTask; static int gBulk, gSocket; static double gT0;
 
 uint64_t fc_strip(uint64_t pointer) {
-    register uint64_t x0 __asm__("x0") = pointer; __asm__(".long 0xdac147e0" : "+r"(x0));      // xpacd x0
+    register uint64_t x0 __asm__("x0") = pointer; __asm__(".long 0xdac147e0" : "+r"(x0));
     return x0;
 }
-// A read of an address that is not kernel memory is a panic ("kaddr not in kernel"), and an address is only as good
-// as the structure offset or pointer decoding it came from. On kernels with 39-bit addresses (A13 ... A17: the image
-// at 0xfffffff0..., the zone map 24 to 64 GB wide) nothing is read outside the image and 96 GB around this app's
-// own proc; a wrongly decoded pointer there is 256 GB off. Kernels with 47-bit addresses spread their heap over
-// hundreds of GB, so there only the address range itself is checked.
 static uint64_t gHeapAnchor;
 int fc_kernel_39bit(void) { return (gInfo.kernelBase >> 40) == 0xffffff; }
 static int addr_ok(uint64_t a) {
     uint64_t v = a | 0xff00000000000000ull, base = gInfo.kernelBase | 0xff00000000000000ull, heap = gHeapAnchor | 0xff00000000000000ull;
     if (v >= base - 0x4000000ull && v < base + 0x10000000ull) return 1;
-    if (fc_kernel_39bit() && gHeapAnchor) return (v > heap ? v - heap : heap - v) < (96ull << 30);       // (a sum would wrap: the heap is near the top)
+    if (fc_kernel_39bit() && gHeapAnchor) return (v > heap ? v - heap : heap - v) < (96ull << 30);
     return v >= 0xfffffe0000000000ull && v < 0xfffffffffffff000ull;
 }
 int fc_kread(uint64_t address, void *out, uint32_t size) {
@@ -42,11 +38,9 @@ int fc_kwrite64(const char *what, uint64_t address, uint64_t value, int live) {
     if ((address & 7) || fc_kread(address, &old, 8)) { L(@"[K] %s: cannot read 0x%llx", what, address); return -1; }
     if (old == value) return 0;
     for (int attempt = 0; attempt < 3; attempt++) {
-        // socket carrier: one direct eight-byte copy
         int s = gSocket ? krw_kwritebuf(address, &value, 8) : !value ? krw_kzero64(address) : value > old ? krw_kmax64(address, value) : krw_kwrite64_exact(address, value);
         if (s != KRWStatusOK) { L(@"[K] %s: store at 0x%llx failed: %@", what, address, krw_last_error()); return -1; }
         if (live) return 0;
-        // a store can become visible a little after the call returns
         for (int i = 0; i < 40; i++) { if (fc_kread(address, &now, 8)) return -1; if (now == value) return 0; usleep(5000); }
         L(@"[K] %s: 0x%llx reads 0x%llx, wanted 0x%llx (was 0x%llx), attempt %d", what, address, now, value, old, attempt);
         old = now;
@@ -54,7 +48,6 @@ int fc_kwrite64(const char *what, uint64_t address, uint64_t value, int live) {
     return -1;
 }
 
-// This process' proc: allproc, newest first.
 static uint64_t find_proc(void) {
     uint64_t p = 0; int32_t self = getpid();
     if (fc_kread(gLayout.allproc + gInfo.kernelSlide, &p, 8)) return 0;
@@ -70,9 +63,62 @@ static uint64_t find_proc(void) {
 uint64_t fc_proc(void) { return gProc; }
 uint64_t fc_task(void) { return gTask; }
 
+/* Bridge between the KASLR resolver's log callback and app_log. Every line
+ * kslide_logf() produces is forwarded, so the resolver's own diagnostics
+ * ("cannot parse ...", "wrong build", "cannot derive ...") appear in the
+ * app's log instead of being lost to stdout. */
+static void kslide_log_bridge(void *context, const char *message) {
+    (void)context;
+    if (!message) return;
+    app_log(message);
+}
+
+/* If krw_ext's download step can hand over the expected size and SHA-256 of
+ * the exact-build kernelcache, verify the downloaded file here before the
+ * resolver parses it. The profile for iPhone14,5 / 24A5424a carries
+ * kernel.size = 66486272 and kernel.sha256 = 8c1c6c03... */
+static int verify_kernelcache_file(NSString *path,
+                                   uint64_t expectedSize,
+                                   NSString *expectedSha256) {
+    if (expectedSize) {
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+        uint64_t size = [attrs[NSFileSize] unsignedLongLongValue];
+        if (size != expectedSize) {
+            L(@"[K] kernelcache size mismatch: got %llu, expected %llu",
+              size, expectedSize);
+            return -1;
+        }
+    }
+    if (expectedSha256.length) {
+        NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+        if (!data) return -1;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+        char hex[65];
+        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+            snprintf(hex + i * 2, 3, "%02x", digest[i]);
+        if (strcasecmp(hex, expectedSha256.UTF8String) != 0) {
+            L(@"[K] kernelcache sha256 mismatch: got %s, expected %s",
+              hex, expectedSha256.UTF8String);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Build the expectation from the profile dictionary if the krw_ext layer
+ * exposes it. Adjust the accessor names to match krw_ext.h. */
+static void kernelcache_expectation_for_build(KSLideKernelcacheExpectation *out) {
+    memset(out, 0, sizeof *out);
+    NSString *size = krw_ext_profile_value(@"kernel.size");
+    NSString *sha = krw_ext_profile_value(@"kernel.sha256");
+    if (size.unsignedLongLongValue)
+        out->expectedSize = size.unsignedLongLongValue;
+    if (sha.length < sizeof out->expectedSha256)
+        snprintf(out->expectedSha256, sizeof out->expectedSha256, "%s", sha.UTF8String);
+}
+
 int kernel_run(void (*hook)(void)) {
-    // The engine's own log: shown as it comes with the launch argument "klog"; else its last lines are kept and
-    // shown when the session fails, so that a report of a failure carries them.
     static NSMutableArray<NSString *> *tail; static dispatch_once_t once; dispatch_once(&once, ^{ tail = [NSMutableArray array]; });
     @synchronized (tail) { [tail removeAllObjects]; }
     BOOL live = [NSProcessInfo.processInfo.arguments containsObject:@"klog"];
@@ -82,12 +128,12 @@ int kernel_run(void (*hook)(void)) {
         if (live) app_log(text.UTF8String); else @synchronized (tail) { [tail addObject:text]; if (tail.count > 30) [tail removeObjectAtIndex:0]; }
     };
     double t0 = CFAbsoluteTimeGetCurrent(); int rc = -1; gT0 = t0;
-    // A session must be closed by the process that opened it: the fast read path stays redirected otherwise, and the
-    // next session hangs until a reboot. Ask for background time so that leaving the app does not suspend it half-way.
     UIApplication *app = UIApplication.sharedApplication; __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
     task = [app beginBackgroundTaskWithName:@"kernel session" expirationHandler:^{ app_log("[K] background time is over while the kernel session is open"); [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; }];
-    // The plan that worked on this device before is kept (see gKRWExtGenericS9).
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults; gKRWExtGenericS9 = [ud boolForKey:@"krw.genericS9"];
+    /* Hand the KASLR resolver its log bridge. The krw_ext layer installs this
+     * as the KSLideLogCallback when it calls kslide_resolve_ex(). */
+    krw_ext_set_kaslr_log_callback(kslide_log_bridge, NULL);
     int s = krw_init(logger);
     if (s != KRWStatusOK && !gKRWExtGenericS9 && [krw_last_error() containsString:@"did not reach the pinned post-store failure: loaded=1"]) {
         L(@"[K] the native zero model loaded completely on this device (%@): trying the generic models", krw_last_error());
@@ -107,7 +153,6 @@ int kernel_run(void (*hook)(void)) {
         int used = 0; for (NSString *path in tokens) if (sandbox_extension_consume(tokens[path].UTF8String) >= 0) used++;
         if (!used) { L(@"[K] RESULT: no sandbox extension for the data volume (%@)", why); break; }
         L(@"[K] %.1f s: read-write sandbox extensions: %d", CFAbsoluteTimeGetCurrent() - t0, used);
-        // ANE carrier: a bulk session makes reads 16-byte copies. The socket carrier reads directly.
         if (!gSocket) { if (krw_kread_bulk_session_begin() != KRWStatusOK) { L(@"[K] RESULT: fast kernel reads are not available on this device (%@)", krw_last_error()); break; } gBulk = 1; }
         uint64_t ro = 0, back = 0, task = 0;
         gProc = find_proc();
