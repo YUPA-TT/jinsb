@@ -25,15 +25,28 @@ typedef struct {
     KRWKernelLayout kernelLayout;
 } KSLideResult;
 
-// Recover the current boot's slide using the freed-page disclosure. The
-// kernelcache must be the exact release image for the running machine/build;
-// it is checked against kern.uuid or kern.version before any grooming starts.
+/* Optional expectation for the kernelcache file. Zero/empty fields are
+ * ignored. When set, the file is checked before parsing so that a truncated
+ * or wrong-build download is reported as such instead of as a parse failure. */
+typedef struct {
+    uint64_t expectedSize;
+    char expectedSha256[65];
+} KSLideKernelcacheExpectation;
+
 KSLideStatus kslide_resolve(const char *kernelcachePath,
                             const char *writableDirectory,
                             unsigned timeoutSeconds,
                             KSLideLogCallback callback,
                             void *callbackContext,
                             KSLideResult *result);
+
+KSLideStatus kslide_resolve_ex(const char *kernelcachePath,
+                               const char *writableDirectory,
+                               unsigned timeoutSeconds,
+                               const KSLideKernelcacheExpectation *expect,
+                               KSLideLogCallback callback,
+                               void *callbackContext,
+                               KSLideResult *result);
 
 const char *kslide_last_reason(void);
 
